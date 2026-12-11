@@ -1,0 +1,303 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>@OutlawAndy · Contributions 2012 → today</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0d1117; overflow: hidden; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #c9d1d9; }
+  canvas { display: block; }
+  #hud { position: fixed; top: 24px; left: 28px; pointer-events: none; text-shadow: 0 0 12px #000; }
+  #who { font-size: 13px; letter-spacing: .2em; color: #39d353; text-transform: uppercase; }
+  #date { font-size: 34px; font-weight: 700; color: #e6edf3; margin: 6px 0 10px; }
+  .stat { font-size: 14px; color: #8b949e; line-height: 1.7; }
+  .stat b { color: #e6edf3; font-weight: 600; }
+  #help { position: fixed; right: 28px; top: 24px; font-size: 12px; color: #6e7681; text-align: right; line-height: 2; }
+  kbd { border: 1px solid #30363d; border-radius: 4px; padding: 0 5px; color: #c9d1d9; background: #161b22; }
+  #bar { position: fixed; left: 28px; right: 28px; bottom: 44px; height: 6px; background: #21262d; border-radius: 3px; cursor: pointer; }
+  #fill { height: 100%; width: 0; background: linear-gradient(90deg, #0e4429, #39d353); border-radius: 3px; box-shadow: 0 0 10px #39d35388; }
+  #ticks { position: fixed; left: 28px; right: 28px; bottom: 22px; height: 14px; font-size: 11px; color: #6e7681; pointer-events: none; }
+  #ticks span { position: absolute; transform: translateX(-50%); }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="hud">
+  <div id="who">@OutlawAndy · Ruby on Rails since 2012</div>
+  <div id="date"></div>
+  <div class="stat">this year <b id="ytd">0</b> · all time <b id="all">0</b></div>
+  <div class="stat">busiest day so far <b id="best">—</b></div>
+</div>
+<div id="help">
+  <kbd>space</kbd> pause · <kbd>←</kbd><kbd>→</kbd> speed <b id="spd"></b><br>
+  <kbd>S</kbd> night / season palette<br>
+  <kbd>O</kbd> overview · <kbd>R</kbd> restart
+</div>
+<div id="bar"><div id="fill"></div></div>
+<div id="ticks"></div>
+
+<script src="contributions.js"></script>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const { start, counts: COUNTS } = window.CONTRIBUTIONS;
+const START = Date.parse(start), DAY = 864e5, N = COUNTS.length;
+const dateOf = i => new Date(START + i * DAY);
+const START_DOW = dateOf(0).getUTCDay();
+const weekOf = i => Math.floor((i + START_DOW) / 7);
+const xOf = i => ((i + START_DOW) % 7 - 3);
+const zOf = i => -weekOf(i);
+const heightOf = c => c ? 0.2 + Math.sqrt(c) * 0.85 : 0;
+const fmtDate = d => d.toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+
+// ---- running stats (prefix sums) ----
+const cum = new Int32Array(N), yearBase = new Int32Array(N), bestIdx = new Int32Array(N);
+const years = [];
+for (let i = 0, s = 0, b = 0; i < N; i++) {
+  const d = dateOf(i);
+  if (d.getUTCMonth() === 0 && d.getUTCDate() === 1) years.push({ year: d.getUTCFullYear(), i, total: 0 });
+  s += COUNTS[i]; cum[i] = s;
+  years[years.length - 1].total += COUNTS[i];
+  yearBase[i] = cum[years[years.length - 1].i] - COUNTS[years[years.length - 1].i];
+  if (COUNTS[i] > COUNTS[b]) b = i;
+  bestIdx[i] = b;
+}
+
+// ---- palettes ----
+const NIGHT = ['#0e4429', '#006d32', '#26a641', '#39d353', '#b9ffcb'].map(c => new THREE.Color(c));
+const SEASONS = [
+  ['#14233f', '#1f4e8c', '#3b82f6', '#93c5fd', '#f0f7ff'], // winter
+  ['#1b4721', '#2f8f3a', '#57c25a', '#9be9a8', '#e6ffe9'], // spring
+  ['#5c3a00', '#b26a00', '#f59e0b', '#ffd84a', '#fff6c2'], // summer
+  ['#4a1208', '#8f2a0e', '#d9480f', '#ff7b39', '#ffd0b0'], // autumn
+].map(p => p.map(c => new THREE.Color(c)));
+const seasonOf = i => Math.floor(((dateOf(i).getUTCMonth() + 1) % 12) / 3);
+const ramp = (stops, t) => {
+  const f = Math.min(Math.max(t, 0), 1) * (stops.length - 1), k = Math.min(Math.floor(f), stops.length - 2);
+  return stops[k].clone().lerp(stops[k + 1], f - k);
+};
+const intensity = c => Math.min(Math.log1p(c) / Math.log1p(20), 1.25) / 1.25;
+let palette = 'season';
+const colorFor = i => ramp(palette === 'night' ? NIGHT : SEASONS[seasonOf(i)], intensity(COUNTS[i]));
+
+// ---- renderer / scene ----
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.prepend(renderer.domElement);
+
+const BG = new THREE.Color(0x0d1117);
+const scene = new THREE.Scene();
+scene.background = BG;
+scene.fog = new THREE.FogExp2(BG, 0.02);
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 5000);
+
+scene.add(new THREE.HemisphereLight(0x9fd8ff, 0x0d1117, 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, 1.3);
+sun.position.set(-6, 10, 4);
+scene.add(sun);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.8, 0.5, 0.6);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ---- ground tiles: every day, the "unbuilt" calendar ----
+const m4 = new THREE.Matrix4();
+const tiles = new THREE.InstancedMesh(new THREE.BoxGeometry(0.84, 0.06, 0.84), new THREE.MeshStandardMaterial({ color: 0x161b22, roughness: 0.9 }), N);
+for (let i = 0; i < N; i++) tiles.setMatrixAt(i, m4.makeTranslation(xOf(i), 0.03, zOf(i)));
+scene.add(tiles);
+
+// ---- bars: days with contributions, grown as the scanline passes ----
+const active = [];
+for (let i = 0; i < N; i++) if (COUNTS[i]) active.push(i);
+const barGeo = new THREE.BoxGeometry(0.84, 1, 0.84);
+barGeo.translate(0, 0.5, 0);
+const barMat = new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.1 });
+barMat.onBeforeCompile = s => {
+  s.fragmentShader = s.fragmentShader.replace('#include <emissivemap_fragment>',
+    '#include <emissivemap_fragment>\n totalEmissiveRadiance += vColor.rgb * 0.35;');
+};
+const bars = new THREE.InstancedMesh(barGeo, barMat, active.length);
+bars.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+bars.frustumCulled = false;
+const baseColors = [];
+const recolor = () => active.forEach((i, k) => { baseColors[k] = colorFor(i); bars.setColorAt(k, baseColors[k]); });
+recolor();
+scene.add(bars);
+
+const lastG = new Float32Array(active.length).fill(-1);
+const easeOutBack = t => 1 + 2.70158 * (t - 1) ** 3 + 1.70158 * (t - 1) ** 2;
+const WHITE = new THREE.Color(1, 1, 1), tmpC = new THREE.Color(), pos = new THREE.Vector3(), scl = new THREE.Vector3(), q = new THREE.Quaternion();
+function updateBars(cursor) {
+  let dirtyColor = false;
+  for (let k = 0; k < active.length; k++) {
+    const i = active[k];
+    const g = Math.min(Math.max((cursor - i) / 5, 0), 1);
+    if (g === lastG[k]) continue;
+    lastG[k] = g;
+    const h = Math.max(heightOf(COUNTS[i]) * easeOutBack(g), 1e-4);
+    bars.setMatrixAt(k, m4.compose(pos.set(xOf(i), 0.04, zOf(i)), q, scl.set(1, h, 1)));
+    bars.setColorAt(k, tmpC.copy(baseColors[k]).lerp(WHITE, g < 1 ? (1 - g) * 0.8 : 0));
+    dirtyColor = true;
+  }
+  bars.instanceMatrix.needsUpdate = true;
+  if (dirtyColor) bars.instanceColor.needsUpdate = true;
+}
+
+// ---- floor labels: years, months, yearly totals ----
+function label(text, { h = 1, color = '#39d353', weight = 700, align = 'center', standing = false } = {}) {
+  const c = document.createElement('canvas'), ctx = c.getContext('2d');
+  const px = 128, font = `${weight} ${px}px ui-monospace, Menlo, monospace`;
+  ctx.font = font;
+  c.width = Math.ceil(ctx.measureText(text).width) + 16; c.height = px * 1.25;
+  ctx.font = font; ctx.fillStyle = color; ctx.textBaseline = 'middle';
+  ctx.fillText(text, 8, c.height / 2);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  const w = h * c.width / c.height;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false }));
+  if (!standing) mesh.rotation.x = -Math.PI / 2;
+  mesh.userData.w = w;
+  mesh.userData.y = standing ? h / 2 : 0.01;
+  mesh.userData.align = align;
+  return mesh;
+}
+const place = (mesh, x, z) => {
+  const dx = mesh.userData.align === 'right' ? -mesh.userData.w / 2 : mesh.userData.align === 'left' ? mesh.userData.w / 2 : 0;
+  mesh.position.set(x + dx, mesh.userData.y, z);
+  scene.add(mesh);
+};
+const MONTHS = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
+for (let i = 0; i < N; i++) {
+  const d = dateOf(i);
+  if (d.getUTCDate() !== 1) continue;
+  place(label(MONTHS[d.getUTCMonth()], { h: 0.7, color: '#6e7681', weight: 400, align: 'right' }), -4.2, zOf(i) + 0.3);
+}
+for (const y of years) {
+  place(label(String(y.year), { h: 2.4, color: '#39d353', align: 'right', standing: true }), -5.6, zOf(y.i) + 0.55);
+  place(label(`${y.total.toLocaleString()} contributions`, { h: 1.5, color: '#c9d1d9', weight: 600, align: 'left', standing: true }), 4.4, zOf(y.i) + 0.55);
+  const line = new THREE.Mesh(new THREE.PlaneGeometry(26, 0.06), new THREE.MeshBasicMaterial({ color: 0x30363d }));
+  line.rotation.x = -Math.PI / 2;
+  line.position.set(-4, 0.012, zOf(y.i) + 0.55);
+  scene.add(line);
+}
+
+// ---- scanline + its light ----
+const scan = new THREE.Mesh(new THREE.PlaneGeometry(7.6, 0.22),
+  new THREE.MeshBasicMaterial({ color: 0x5dff8a, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, toneMapped: false, depthWrite: false }));
+scan.rotation.x = -Math.PI / 2;
+scene.add(scan);
+const glow = new THREE.PointLight(0x7dffa0, 60, 22, 1.6);
+scene.add(glow);
+
+// ---- stars that ride along with the camera ----
+const starPos = new Float32Array(3000 * 3);
+for (let s = 0; s < 3000; s++) {
+  const v = new THREE.Vector3().randomDirection().multiplyScalar(1500);
+  v.y = Math.abs(v.y) + 40;
+  starPos.set([v.x, v.y, v.z], s * 3);
+}
+const stars = new THREE.Points(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(starPos, 3)),
+  new THREE.PointsMaterial({ color: 0x8b949e, size: 1.4, sizeAttenuation: false, fog: false }));
+scene.add(stars);
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(4000, 4000), new THREE.MeshBasicMaterial({ color: 0x0a0d12 }));
+floor.rotation.x = -Math.PI / 2;
+scene.add(floor);
+
+// ---- HUD ----
+const $ = id => document.getElementById(id);
+const SPEEDS = [7, 21, 42, 70, 140, 280]; // days per second
+let speedIdx = 4, paused = false, overview = false, cursor = -25, autoOverview = false;
+const showSpeed = () => $('spd').textContent = `${SPEEDS[speedIdx]} days/s`;
+showSpeed();
+$('ticks').innerHTML = years.map(y => `<span style="left:${(y.i / N * 100).toFixed(2)}%">${y.year}</span>`).join('');
+$('bar').addEventListener('click', e => {
+  const r = e.currentTarget.getBoundingClientRect();
+  cursor = (e.clientX - r.left) / r.width * N;
+  overview = autoOverview = false;
+});
+addEventListener('keydown', e => {
+  if (e.code === 'Space') paused = !paused;
+  else if (e.code === 'ArrowRight') speedIdx = Math.min(speedIdx + 1, SPEEDS.length - 1);
+  else if (e.code === 'ArrowLeft') speedIdx = Math.max(speedIdx - 1, 0);
+  else if (e.code === 'KeyO') overview = !overview;
+  else if (e.code === 'KeyR') { cursor = -25; overview = autoOverview = false; paused = false; }
+  else if (e.code === 'KeyS') { palette = palette === 'night' ? 'season' : 'night'; recolor(); lastG.fill(-1); }
+  else return;
+  e.preventDefault();
+  showSpeed();
+});
+function updateHud() {
+  const i = Math.min(Math.max(Math.floor(cursor), 0), N - 1);
+  $('date').textContent = fmtDate(dateOf(i));
+  $('ytd').textContent = (cum[i] - yearBase[i]).toLocaleString();
+  $('all').textContent = cum[i].toLocaleString();
+  const b = bestIdx[i];
+  $('best').textContent = COUNTS[b] ? `${COUNTS[b]} on ${fmtDate(dateOf(b))}` : '—';
+  $('fill').style.width = `${Math.min(Math.max(cursor / N, 0), 1) * 100}%`;
+}
+
+// ---- camera rig ----
+const camPos = new THREE.Vector3(0, 60, 40), look = new THREE.Vector3(0, 0, -30);
+const tp = new THREE.Vector3(), tl = new THREE.Vector3();
+const zEnd = zOf(N - 1);
+let last = performance.now();
+let t = 0;
+
+renderer.setAnimationLoop(() => {
+  const now = performance.now(), dt = Math.min((now - last) / 1000, 0.05); last = now;
+  t += dt;
+  if (!paused && cursor < N + 8) cursor += SPEEDS[speedIdx] * dt;
+  if (cursor >= N + 8 && !autoOverview) { autoOverview = overview = true; }
+
+  const zc = -(cursor + START_DOW) / 7;
+  let fogTarget;
+  if (overview) {
+    const a = t * 0.12;
+    tp.set(Math.sin(a) * 40, 30 + Math.cos(a * 0.7) * 6, zEnd - 40);
+    tl.set(0, 0, zEnd + 70);
+    fogTarget = 0.006;
+  } else {
+    tp.set(Math.sin(t * 0.15) * 5, 14 + Math.sin(t * 0.11) * 2, zc + 15);
+    tl.set(0, 0, zc - 20);
+    fogTarget = 0.02;
+  }
+  const k = 1 - Math.exp(-dt * (overview ? 1.0 : 2.5));
+  camPos.lerp(tp, k);
+  look.lerp(tl, k);
+  camera.position.copy(camPos);
+  camera.lookAt(look);
+  scene.fog.density += (fogTarget - scene.fog.density) * k;
+
+  scan.position.set(0, 0.08, zc);
+  scan.visible = cursor < N;
+  glow.position.set(0, 4, zc - 1);
+  stars.position.set(camera.position.x, 0, camera.position.z);
+  floor.position.set(camera.position.x, -0.01, camera.position.z);
+
+  updateBars(cursor);
+  updateHud();
+  composer.render();
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,44 @@
+#!/usr/bin/env ruby
+# Refreshes contributions.js with daily contribution counts from GitHub.
+# Usage: bin/update [login]   (requires an authenticated `gh`)
+
+require "date"
+require "json"
+require "open3"
+
+LOGIN = ARGV.fetch(0, "OutlawAndy")
+START = Date.new(2012, 1, 1)
+OUTPUT = File.expand_path("../contributions.js", __dir__)
+
+QUERY = <<~GRAPHQL
+  query($login: String!, $from: DateTime!, $to: DateTime!) {
+    user(login: $login) {
+      contributionsCollection(from: $from, to: $to) {
+        contributionCalendar { weeks { contributionDays { date contributionCount } } }
+      }
+    }
+  }
+GRAPHQL
+
+def days_in(year)
+  out, status = Open3.capture2(
+    "gh", "api", "graphql", "-f", "query=#{QUERY}", "-f", "login=#{LOGIN}",
+    "-f", "from=#{year}-01-01T00:00:00Z", "-f", "to=#{year}-12-31T23:59:59Z"
+  )
+  abort "gh api graphql failed for #{year}" unless status.success?
+
+  JSON.parse(out)
+    .dig("data", "user", "contributionsCollection", "contributionCalendar", "weeks")
+    .flat_map { |week| week["contributionDays"] }
+end
+
+today = Date.today
+days = (START.year..today.year).flat_map { |year| days_in(year) }
+  .select { |day| Date.iso8601(day["date"]).between?(START, today) }
+
+expected = (today - START).to_i + 1
+abort "expected #{expected} consecutive days, got #{days.size}" unless days.size == expected
+
+counts = days.map { |day| day["contributionCount"] }
+File.write(OUTPUT, "window.CONTRIBUTIONS = #{JSON.generate(start: START.iso8601, counts:)};\n")
+puts "#{counts.size} days, #{counts.sum} contributions through #{days.last["date"]}"
